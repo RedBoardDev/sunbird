@@ -257,6 +257,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "new-guild-settings"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "no-accidental-calls"
 version = "0.1.0"
 dependencies = [

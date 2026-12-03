@@ -21,6 +21,7 @@ members  = [
   "message-latency",
   "message-logger",
   "more-quick-reactions",
+  "new-guild-settings",
   "no-accidental-calls",
   "no-blocked-messages",
   "no-haptics",
