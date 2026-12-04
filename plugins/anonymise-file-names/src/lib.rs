@@ -3,7 +3,7 @@ use std::{
       Cell,
       RefCell,
    },
-   collections::VecDeque,
+   collections::HashMap,
 };
 
 use exports::sunbird::plugin::discord_write_handler;
@@ -12,23 +12,34 @@ use sunbird::plugin::{
       Interceptor,
       Method,
       Request,
+      Response,
       Route,
    },
-   discord_write::intercept_requests,
+   discord_write::{
+      intercept_requests,
+      intercept_responses,
+   },
    entities::Body,
    host::now,
+   json::{
+      Kind,
+      Value as Json,
+   },
 };
 use sunbird_sdk::Api;
 
 const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const MAX_PART_LEN: usize = 64;
-const MAX_RECORDED_NAMES: usize = 128;
+// Keep pending upload records for 24 hours so abandoned drafts expire without
+// evicting active ones.
+const PENDING_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Upload,
    Message,
    Edit,
+   UploadResponse,
 }
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
@@ -73,11 +84,76 @@ struct Options {
    prefix:            String,
 }
 
+struct PendingName {
+   count:       usize,
+   recorded_at: u64,
+}
+
+#[derive(Default)]
+struct PendingUploads {
+   /// Channel-scoped basenames reserved by `POST /attachments`, before the
+   /// server returns the full cloud `upload_filename`.
+   names:   HashMap<(Option<u64>, String), PendingName>,
+   /// Exact cloud `upload_filename` paths returned by `POST /attachments`.
+   uploads: HashMap<String, u64>,
+}
+
+impl PendingUploads {
+   fn prune(&mut self, current_ms: u64) {
+      self
+         .names
+         .retain(|_, entry| current_ms.saturating_sub(entry.recorded_at) <= PENDING_TTL_MS);
+      self
+         .uploads
+         .retain(|_, recorded_at| current_ms.saturating_sub(*recorded_at) <= PENDING_TTL_MS);
+   }
+
+   fn record_name(&mut self, channel: Option<u64>, name: &str, current_ms: u64) {
+      self.prune(current_ms);
+      let key = (channel, name.to_ascii_lowercase());
+      let entry = self.names.entry(key).or_insert(PendingName {
+         count:       0,
+         recorded_at: current_ms,
+      });
+      entry.count = entry.count.saturating_add(1);
+      entry.recorded_at = current_ms;
+   }
+
+   fn promote_upload(&mut self, channel: Option<u64>, upload_filename: &str, current_ms: u64) {
+      let Some(basename) = upload_filename.rsplit('/').next() else {
+         return;
+      };
+      if self.take_name(channel, basename) {
+         self.prune(current_ms);
+         self.uploads.insert(upload_filename.to_owned(), current_ms);
+      }
+   }
+
+   fn take_name(&mut self, channel: Option<u64>, basename: &str) -> bool {
+      let key = (channel, basename.to_ascii_lowercase());
+      let Some(entry) = self.names.get_mut(&key) else {
+         return false;
+      };
+      entry.count = entry.count.saturating_sub(1);
+      if entry.count == 0 {
+         self.names.remove(&key);
+      }
+      true
+   }
+
+   fn take_upload(&mut self, channel: Option<u64>, upload_filename: &str, basename: &str) -> bool {
+      if self.uploads.remove(upload_filename).is_some() {
+         return true;
+      }
+      self.take_name(channel, basename)
+   }
+}
+
 thread_local! {
    static SEED: Cell<u64> = const { Cell::new(0) };
    static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
-   static GENERATED_NAMES: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+   static PENDING: RefCell<PendingUploads> = RefCell::new(PendingUploads::default());
 }
 
 struct Rng {
@@ -152,22 +228,6 @@ fn sanitize_part(raw: &str) -> String {
       .collect()
 }
 
-fn record_generated_name(name: String) {
-   GENERATED_NAMES.with_borrow_mut(|names| {
-      if names.iter().any(|entry| entry.eq_ignore_ascii_case(&name)) {
-         return;
-      }
-      if names.len() >= MAX_RECORDED_NAMES {
-         names.pop_front();
-      }
-      names.push_back(name);
-   });
-}
-
-fn is_recorded_name(name: &str) -> bool {
-   GENERATED_NAMES.with_borrow(|names| names.iter().any(|entry| entry.eq_ignore_ascii_case(name)))
-}
-
 /// The `.ext` or `.tar.ext` ending of `filename`, at most 16 alphanumerics.
 fn extension(filename: &str) -> Option<&str> {
    let dot = filename.rfind('.')?;
@@ -224,8 +284,8 @@ fn alias_pattern(name: &str) -> bool {
       && ext_lower.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) -> bool {
-   let mut changed = false;
+fn anonymise_attachments(channel: Option<u64>, body: &Body, options: &Options, rng: &mut Rng) {
+   let current_ms = now();
    for attachment in body.uploads() {
       let Some(filename) = attachment.filename() else {
          continue;
@@ -235,15 +295,35 @@ fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) -> bool 
       }
       let new = anonymise(&filename, options, rng);
       if attachment.set_filename(&new).is_ok() {
-         record_generated_name(new);
-         changed = true;
+         PENDING.with_borrow_mut(|pending| pending.record_name(channel, &new, current_ms));
       }
    }
-   changed
 }
 
-fn rename_message_attachments(body: &Body) -> bool {
-   let mut changed = false;
+fn record_upload_response(channel: Option<u64>, body: &Body) {
+   let Some(text) = body.text() else {
+      return;
+   };
+   let Some(parsed) = Json::parse(&text) else {
+      return;
+   };
+   let Some(attachments) = parsed
+      .get("attachments")
+      .filter(|items| items.kind() == Kind::Array)
+   else {
+      return;
+   };
+   let current_ms = now();
+   PENDING.with_borrow_mut(|pending| {
+      for item in attachments.items() {
+         if let Some(upload_filename) = item.get("upload_filename").and_then(|value| value.text()) {
+            pending.promote_upload(channel, &upload_filename, current_ms);
+         }
+      }
+   });
+}
+
+fn rename_message_attachments(channel: Option<u64>, body: &Body) {
    for message in body.messages() {
       for attachment in message.attachments() {
          let Some(uploaded) = attachment.uploaded_filename() else {
@@ -255,7 +335,9 @@ fn rename_message_attachments(body: &Body) -> bool {
          let Some(name) = uploaded.rsplit('/').next() else {
             continue;
          };
-         if !is_recorded_name(name) && !alias_pattern(name) {
+         let matched =
+            PENDING.with_borrow_mut(|pending| pending.take_upload(channel, &uploaded, name));
+         if !matched && !alias_pattern(name) {
             continue;
          }
          if filename == name && attachment.title().is_none() {
@@ -263,11 +345,9 @@ fn rename_message_attachments(body: &Body) -> bool {
          }
          if attachment.set_filename(name).is_ok() {
             let _ = attachment.clear_title();
-            changed = true;
          }
       }
    }
-   changed
 }
 
 struct AnonymiseFileNames;
@@ -286,6 +366,10 @@ impl Plugin for AnonymiseFileNames {
          method:   Some(Method::Post),
          endpoint: Api::Attachments.into(),
       });
+      let upload_response = intercept_responses(Hook::UploadResponse.into(), &Route {
+         method:   Some(Method::Post),
+         endpoint: Api::Attachments.into(),
+      });
       let message = intercept_requests(Hook::Message.into(), &Route {
          method:   Some(Method::Post),
          endpoint: Api::Messages.into(),
@@ -294,25 +378,38 @@ impl Plugin for AnonymiseFileNames {
          method:   Some(Method::Patch),
          endpoint: Api::Message.into(),
       });
-      HOOKS.set(vec![upload, message, edit]);
+      HOOKS.set(vec![upload, upload_response, message, edit]);
       Ok(())
    }
 
    fn discord_request(
       tag: Hook,
-      _request: Request,
+      request: Request,
       body: &Body,
    ) -> discord_write_handler::RequestVerdict {
       match tag {
          Hook::Upload => {
             let options = Options::load();
             let mut rng = Rng::new();
-            anonymise_attachments(body, &options, &mut rng);
+            anonymise_attachments(request.channel, body, &options, &mut rng);
          },
          Hook::Message | Hook::Edit => {
-            rename_message_attachments(body);
+            rename_message_attachments(request.channel, body);
          },
+         Hook::UploadResponse => {},
       }
       discord_write_handler::RequestVerdict::Keep
+   }
+
+   async fn discord_rewrite_response(
+      tag: Hook,
+      request: Request,
+      status: u16,
+      body: &Body,
+   ) -> Option<Response> {
+      if matches!(tag, Hook::UploadResponse) && (200..300).contains(&status) {
+         record_upload_response(request.channel, body);
+      }
+      None
    }
 }
