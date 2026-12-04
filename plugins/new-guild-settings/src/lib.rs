@@ -18,6 +18,7 @@ use sunbird::plugin::{
    host::{
       current_user,
       now,
+      running_on,
    },
    json::Value as Json,
    log::{
@@ -28,6 +29,7 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   types::Platform,
 };
 use sunbird_sdk::Event;
 
@@ -140,8 +142,10 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
-   self_id:      Option<u64>,
-   known_guilds: HashSet<u64>,
+   self_id:          Option<u64>,
+   ready_subscribed: bool,
+   known_guilds:     HashSet<u64>,
+   in_flight:        HashSet<u64>,
 }
 
 thread_local! {
@@ -197,6 +201,27 @@ async fn seed_known_guilds_from_cache() {
          }
       }
    });
+}
+
+async fn sync_account() {
+   if STATE.with_borrow(|state| state.ready_subscribed) {
+      return;
+   }
+   let Some(me) = current_user() else {
+      return;
+   };
+   let switched = STATE.with_borrow_mut(|state| {
+      let switched = state.self_id.is_some_and(|prev| prev != me);
+      if switched {
+         state.known_guilds.clear();
+         state.in_flight.clear();
+      }
+      state.self_id = Some(me);
+      switched
+   });
+   if switched {
+      seed_known_guilds_from_cache().await;
+   }
 }
 
 fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
@@ -316,7 +341,7 @@ fn parse_iso8601_ms(input: &str) -> Option<u64> {
    u64::try_from(total_ms).ok()
 }
 
-async fn apply_guild_settings(guild_id: u64) {
+async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> bool {
    let options = Options::load();
    let message_notifications = options.messages.api_value();
    if !options.guild
@@ -327,7 +352,10 @@ async fn apply_guild_settings(guild_id: u64) {
       && !options.hide_muted_channels
       && message_notifications.is_none()
    {
-      return;
+      return true;
+   }
+   if STATE.with_borrow(|state| state.self_id != expected_account) {
+      return false;
    }
    let body = GuildSettingsPatch {
       muted: options.guild,
@@ -347,7 +375,7 @@ async fn apply_guild_settings(guild_id: u64) {
       body:   Some(body),
    };
    match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) => {},
+      Ok(response) if (200..300).contains(&response.status) => true,
       Ok(response) => {
          write(
             Level::Warn,
@@ -356,6 +384,7 @@ async fn apply_guild_settings(guild_id: u64) {
                response.status
             ),
          );
+         false
       },
       Err(err) => {
          write(
@@ -365,6 +394,7 @@ async fn apply_guild_settings(guild_id: u64) {
                err.name()
             ),
          );
+         false
       },
    }
 }
@@ -392,9 +422,17 @@ impl Plugin for NewGuildSettings {
          author:  None,
       };
       let mut hooks = Vec::with_capacity(3);
-      if let Ok(ready) = subscribe(Hook::Ready.into(), Event::Ready.name(), all) {
-         hooks.push(ready);
-      }
+      // Mobile Phoenix does not expose READY in its gateway registry; account
+      // switches are still detected via `current_user()` on guild events.
+      let ready_subscribed = if matches!(running_on(), Platform::Android | Platform::Ios) {
+         false
+      } else {
+         hooks.push(subscribe(Hook::Ready.into(), Event::Ready.name(), all)?);
+         true
+      };
+      STATE.with_borrow_mut(|state| {
+         state.ready_subscribed = ready_subscribed;
+      });
       hooks.push(subscribe(
          Hook::GuildCreate.into(),
          Event::GuildCreate.name(),
@@ -422,6 +460,7 @@ impl Plugin for NewGuildSettings {
                if let Some(me) = me {
                   if state.self_id.is_some_and(|prev| prev != me) {
                      state.known_guilds.clear();
+                     state.in_flight.clear();
                   }
                   state.self_id = Some(me);
                }
@@ -439,7 +478,10 @@ impl Plugin for NewGuildSettings {
             });
          },
          Hook::GuildCreate => {
-            if json.get("lurker").and_then(|value| value.boolean()) == Some(true) {
+            sync_account().await;
+            if json.get("unavailable").and_then(|value| value.boolean()) == Some(true)
+               || json.get("lurker").and_then(|value| value.boolean()) == Some(true)
+            {
                return;
             }
             let Some(guild_id) = json
@@ -450,27 +492,42 @@ impl Plugin for NewGuildSettings {
             else {
                return;
             };
-            let (is_new, self_id) =
-               STATE.with_borrow_mut(|state| (state.known_guilds.insert(guild_id), state.self_id));
-            if !is_new {
-               return;
-            }
-            // Don't mute servers the user just created themselves.
-            if self_id.is_some() && guild_owner(&json) == self_id {
-               return;
-            }
             let Some(joined_at) = json.get("joined_at").and_then(|value| value.text()) else {
                return;
             };
             let Some(joined_ms) = parse_iso8601_ms(&joined_at) else {
                return;
             };
-            if now().abs_diff(joined_ms) > RECENT_JOIN_MS {
+            let is_recent = now().abs_diff(joined_ms) <= RECENT_JOIN_MS;
+            let owner_id = guild_owner(&json);
+
+            let expected_account = STATE.with_borrow_mut(|state| {
+               if state.known_guilds.contains(&guild_id) || state.in_flight.contains(&guild_id) {
+                  return None;
+               }
+               // Mark stale joins and self-created servers as known without
+               // patching them.
+               if !is_recent || (state.self_id.is_some() && owner_id == state.self_id) {
+                  state.known_guilds.insert(guild_id);
+                  return None;
+               }
+               state.in_flight.insert(guild_id);
+               Some(state.self_id)
+            });
+            let Some(expected_account) = expected_account else {
                return;
-            }
-            apply_guild_settings(guild_id).await;
+            };
+
+            let applied = apply_guild_settings(guild_id, expected_account).await;
+            STATE.with_borrow_mut(|state| {
+               state.in_flight.remove(&guild_id);
+               if applied && state.self_id == expected_account {
+                  state.known_guilds.insert(guild_id);
+               }
+            });
          },
          Hook::GuildDelete => {
+            sync_account().await;
             if json.get("unavailable").and_then(|value| value.boolean()) == Some(true) {
                return;
             }
@@ -484,6 +541,7 @@ impl Plugin for NewGuildSettings {
             };
             STATE.with_borrow_mut(|state| {
                state.known_guilds.remove(&guild_id);
+               state.in_flight.remove(&guild_id);
             });
          },
       }
